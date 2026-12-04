@@ -103,7 +103,11 @@ fn standard_hash_tables_keep_full_identity_even_with_identical_hashes() {
             map.insert(
                 Key::from_connection(c),
                 driver::Decision {
-                    allow: i % 2 == 0,
+                    action: if i % 2 == 0 {
+                        driver::CachedAction::Allow
+                    } else {
+                        driver::CachedAction::Drop
+                    },
                     expires: EXPIRES,
                 },
             );

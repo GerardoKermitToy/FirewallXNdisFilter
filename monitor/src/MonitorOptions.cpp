@@ -231,6 +231,8 @@ void PrintUsage(FILE* out) {
         "  --verdict V [--match IP[:PORT] | --match-any IP[:PORT]]\n"
         "                   V: accept | permanent-accept | block | permanent-block\n"
         "                      | drop | permanent-drop. Redirects are NOT supported.\n"
+        "                   Block/PermanentBlock: safe TCP RST or ICMP port-unreachable reply.\n"
+        "                   Drop/PermanentDrop: silent discard. Replies require a rebuilt SYS.\n"
         "                   --match tests the remote endpoint in BOTH directions.\n"
         "                   --match-any tests either endpoint (for bridged traffic).\n"
         "                   Unmatched events get PermanentAccept. Without a match,\n"

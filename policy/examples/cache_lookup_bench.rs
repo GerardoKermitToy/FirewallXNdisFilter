@@ -208,18 +208,19 @@ fn valid<const N: usize>(c: &Connection) -> bool {
     matches!(c.protocol, 6 | 17) && c.ipv6 == (N == 16)
 }
 fn read_decision(value: Option<&driver::Decision>, now: u64) -> Option<bool> {
-    value.and_then(|v| (v.expires > now).then_some(v.allow))
+    value.and_then(|v| (v.expires > now).then_some(v.action == driver::CachedAction::Allow))
 }
 fn apply_decision(value: Option<&mut driver::Decision>, now: u64, ttl: u64) -> Option<bool> {
     let value = value?;
     if value.expires <= now {
         return None;
     }
-    if value.allow {
+    if value.action == driver::CachedAction::Allow {
         value.expires = now.saturating_add(ttl);
     }
-    Some(value.allow)
+    Some(value.action == driver::CachedAction::Allow)
 }
+// Keep this comparison two-state: the frozen linear cache predates Block.
 trait Lookup {
     fn read(&self, c: &Connection, now: u64) -> Option<bool>;
     fn apply(&mut self, c: &Connection, now: u64, ttl: u64) -> Option<bool>;
@@ -227,9 +228,11 @@ trait Lookup {
 impl Lookup for driver::Caches {
     fn read(&self, c: &Connection, now: u64) -> Option<bool> {
         self.get(c, now)
+            .map(|action| action == driver::CachedAction::Allow)
     }
     fn apply(&mut self, c: &Connection, now: u64, ttl: u64) -> Option<bool> {
         self.apply(c, now, ttl)
+            .map(|action| action == driver::CachedAction::Allow)
     }
 }
 impl Lookup for legacy::Caches {
@@ -337,7 +340,11 @@ impl<const N: usize> Store<N> {
             store.insert(
                 c,
                 driver::Decision {
-                    allow: i % 2 == 0,
+                    action: if i % 2 == 0 {
+                        driver::CachedAction::Allow
+                    } else {
+                        driver::CachedAction::Drop
+                    },
                     expires: EXPIRES,
                 },
             );
@@ -364,7 +371,7 @@ impl<const N: usize> Store<N> {
             Self::Legacy(cache) => {
                 let mut work = legacy::CacheWork::prepare(cache.plan(c));
                 let decision = legacy::Decision {
-                    allow: decision.allow,
+                    allow: decision.action == driver::CachedAction::Allow,
                     expires: decision.expires,
                 };
                 assert!(cache.insert(c, decision, NOW, &mut work));

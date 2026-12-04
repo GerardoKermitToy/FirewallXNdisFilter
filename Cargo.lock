@@ -232,6 +232,7 @@ name = "firewallx-native-tests"
 version = "0.1.0"
 dependencies = [
  "bindgen",
+ "firewallx-policy",
  "firewallx-protocol",
  "likely_stable",
  "wdk-build",

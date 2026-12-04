@@ -39,6 +39,8 @@ struct Adapter {
     info: AdapterInfo,
     id: u64,
     active: u64,
+    icmp_window_ms: u64,
+    icmp_responses: u32,
     interface_index: u32,
     running: u8,
     pause_pending: u8,

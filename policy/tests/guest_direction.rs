@@ -132,9 +132,13 @@ fn sandbox_ping_and_tcp_requests_are_outbound_replies_inbound() {
 }
 
 #[test]
-fn guest_wire_direction_and_endpoints_survive_allow_and_drop() {
+fn guest_wire_direction_and_endpoints_survive_allow_block_and_drop() {
     for protocol in [1, 6] {
-        for verdict in [Verdict::PermanentAccept, Verdict::PermanentDrop] {
+        for (verdict, finish) in [
+            (Verdict::PermanentAccept, Finish::Allow),
+            (Verdict::PermanentBlock, Finish::Block),
+            (Verdict::PermanentDrop, Finish::Drop),
+        ] {
             let request = sandbox_request(protocol);
             for (path, bytes, direction) in [
                 (NdisPath::Receive, request.clone(), 0),
@@ -162,14 +166,7 @@ fn guest_wire_direction_and_endpoints_survive_allow_and_drop() {
                 assert_eq!(&event[36..], &bytes[14..]);
                 let action = engine.verdict(id, verdict, 101).unwrap();
                 assert_eq!(action.nbl, 7);
-                assert_eq!(
-                    action.finish,
-                    if verdict.allows() {
-                        Finish::Allow
-                    } else {
-                        Finish::Drop
-                    }
-                );
+                assert_eq!(action.finish, finish);
             }
         }
     }
@@ -177,7 +174,11 @@ fn guest_wire_direction_and_endpoints_survive_allow_and_drop() {
 
 #[test]
 fn tcp_reply_reuses_the_same_normalized_tuple_cache_entry() {
-    for verdict in [Verdict::PermanentAccept, Verdict::PermanentDrop] {
+    for (verdict, finish) in [
+        (Verdict::PermanentAccept, Finish::Allow),
+        (Verdict::PermanentBlock, Finish::Block),
+        (Verdict::PermanentDrop, Finish::Drop),
+    ] {
         let mut engine = engine();
         let request = sandbox_request(6);
         let outgoing = parse(&request, NdisPath::Receive);
@@ -188,14 +189,7 @@ fn tcp_reply_reuses_the_same_normalized_tuple_cache_entry() {
         let incoming = parse(&response, NdisPath::Send);
         let action = engine.preflight(101, &incoming, 2, 102).unwrap_err();
         assert_eq!(action.nbl, 2);
-        assert_eq!(
-            action.finish,
-            if verdict.allows() {
-                Finish::Allow
-            } else {
-                Finish::Drop
-            }
-        );
+        assert_eq!(action.finish, finish);
         assert_eq!(engine.stats().cache_hits, 1);
         assert!(!engine.has_events());
     }

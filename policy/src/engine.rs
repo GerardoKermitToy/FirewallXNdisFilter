@@ -1,6 +1,6 @@
 use crate::{
     bandwidth::{BandwidthGroup, BandwidthStore},
-    cache::{CacheAllocator, CachePlan, CacheWork, Caches, Decision},
+    cache::{CacheAllocator, CachePlan, CacheWork, CachedAction, Caches, Decision},
     packet::{NdisPath, Packet},
     storage::{Handle, List},
 };
@@ -23,8 +23,20 @@ const MAX_QUEUED_LOGS: usize = 1000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Finish {
     Allow,
+    /// An explicit userspace Block/PermanentBlock, including a cached decision.
+    Block,
+    /// Silent discard; also used by fail-closed fallback and invalidation.
     Drop,
     Cancel,
+}
+impl From<CachedAction> for Finish {
+    fn from(action: CachedAction) -> Self {
+        match action {
+            CachedAction::Allow => Self::Allow,
+            CachedAction::Block => Self::Block,
+            CachedAction::Drop => Self::Drop,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Action {
@@ -925,15 +937,15 @@ impl Engine {
         let mut send = *packet;
         send.orient(NdisPath::Send);
         // SAFETY: cache_bank found a live, running and non-dirty interface.
-        let allow = unsafe { self.interfaces.get_mut(bank) }.caches.apply(
+        let action = unsafe { self.interfaces.get_mut(bank) }.caches.apply(
             &send.connection,
             now,
             self.cache_ttl,
         )?;
         self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
         self.stats.received = self.stats.received.saturating_add(1);
-        self.account(interface_index, packet, allow, work);
-        Some(if allow { Finish::Allow } else { Finish::Drop })
+        self.account(interface_index, packet, action == CachedAction::Allow, work);
+        Some(action.into())
     }
     fn immediate(
         &mut self,
@@ -964,12 +976,12 @@ impl Engine {
                 interface,
             );
         }
-        let allow = if !active {
+        let action = if !active {
             self.packet_warning(
                 interface_index,
                 "packet dropped because its interface is not running",
             );
-            false
+            CachedAction::Drop
         } else {
             let handle = interface.expect("active interface has a live handle");
             // SAFETY: the live handle remains valid throughout this locked call.
@@ -977,18 +989,18 @@ impl Engine {
             if bank.dirty || !Self::cache_eligible(packet) {
                 return (None, interface);
             }
-            let Some(allow) = bank.caches.apply(&packet.connection, now, self.cache_ttl) else {
+            let Some(action) = bank.caches.apply(&packet.connection, now, self.cache_ttl) else {
                 return (None, interface);
             };
             self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
-            allow
+            action
         };
         self.stats.received = self.stats.received.saturating_add(1);
-        self.account(interface_index, packet, allow, work);
+        self.account(interface_index, packet, action == CachedAction::Allow, work);
         (
             Some(Action {
                 nbl,
-                finish: if allow { Finish::Allow } else { Finish::Drop },
+                finish: action.into(),
             }),
             interface,
         )
@@ -1215,6 +1227,7 @@ impl Engine {
         if p.deadline <= now || !self.online || p.invalidated {
             return Err(VerdictError::NotFound);
         }
+        let action = CachedAction::from(verdict);
         if verdict.permanent()
             && Self::cache_eligible(&p.packet)
             && let Some(bank) = self.interfaces.find(|interface| {
@@ -1231,7 +1244,7 @@ impl Engine {
             let inserted = interface.caches.insert(
                 &p.packet.connection,
                 Decision {
-                    allow: verdict.allows(),
+                    action,
                     expires: now.saturating_add(self.cache_ttl),
                 },
                 now,
@@ -1255,15 +1268,7 @@ impl Engine {
                 );
             }
         }
-        Ok(self.claim(
-            handle,
-            if verdict.allows() {
-                Finish::Allow
-            } else {
-                Finish::Drop
-            },
-            bandwidth,
-        ))
+        Ok(self.claim(handle, action.into(), bandwidth))
     }
     // One owned nbl at a time, never an unbounded array on the kernel stack.
     pub fn take_due(&mut self, now: u64) -> Option<Action> {
@@ -1922,7 +1927,7 @@ mod tests {
             e.read(&mut [0; MAX_LOG_RECORD]);
             assert_eq!(
                 e.verdict(blocked, Verdict::Block, 101).unwrap().finish,
-                Finish::Drop
+                Finish::Block
             );
             assert_eq!(e.read(&mut [0; MAX_LOG_RECORD]), 0);
         }
@@ -3203,6 +3208,8 @@ mod tests {
                     nbl: 1,
                     finish: if verdict.allows() {
                         Finish::Allow
+                    } else if verdict.blocks() {
+                        Finish::Block
                     } else {
                         Finish::Drop
                     },
@@ -3216,6 +3223,8 @@ mod tests {
                         nbl: 2,
                         finish: if verdict.allows() {
                             Finish::Allow
+                        } else if verdict.blocks() {
+                            Finish::Block
                         } else {
                             Finish::Drop
                         },
@@ -3469,6 +3478,8 @@ mod tests {
                         .unwrap();
                     let finish = if verdict.allows() {
                         Finish::Allow
+                    } else if verdict.blocks() {
+                        Finish::Block
                     } else {
                         Finish::Drop
                     };
@@ -3527,6 +3538,8 @@ mod tests {
                         .unwrap();
                     let finish = if verdict.allows() {
                         Finish::Allow
+                    } else if verdict.blocks() {
+                        Finish::Block
                     } else {
                         Finish::Drop
                     };
@@ -3542,47 +3555,60 @@ mod tests {
     }
 
     #[test]
-    fn retry_rechecks_cancellation_invalidation_and_deadline() {
-        for scenario in 0..3 {
-            let mut e = engine();
-            let p = cache_packet(false, 17, 2000);
-            let Submission::Pending(id) = e.submit(101, p, 1, Some(44), 100, record(&p)) else {
-                panic!("expected pending packet");
-            };
-            let mut bandwidth = BandwidthWork::prepare(e.bandwidth_plan());
-            assert_eq!(
-                e.verdict_with_work(
-                    id,
-                    Verdict::PermanentAccept,
-                    101,
-                    &mut CacheWork::empty(),
-                    &mut bandwidth,
-                ),
-                Err(VerdictError::RetryCache)
-            );
-            assert_eq!(e.pending_count(), 1);
-            let now = match scenario {
-                0 => {
-                    assert_eq!(e.cancel(101, 44).unwrap().finish, Finish::Cancel);
-                    102
+    fn retry_rechecks_cancellation_invalidation_deadline_and_disconnect() {
+        for verdict in [
+            Verdict::PermanentAccept,
+            Verdict::PermanentBlock,
+            Verdict::PermanentDrop,
+        ] {
+            for scenario in 0..4 {
+                let mut e = default_engine();
+                e.configure(2000, 60000, true);
+                let p = cache_packet(false, 17, 2000);
+                let Submission::Pending(id) = e.submit(101, p, 1, Some(44), 100, record(&p)) else {
+                    panic!("expected pending packet");
+                };
+                let mut bandwidth = BandwidthWork::prepare(e.bandwidth_plan());
+                assert_eq!(
+                    e.verdict_with_work(id, verdict, 101, &mut CacheWork::empty(), &mut bandwidth,),
+                    Err(VerdictError::RetryCache)
+                );
+                assert_eq!(e.pending_count(), 1);
+                let mut work = CacheWork::prepare(e.cache_plan(id, verdict, 101));
+                let now = match scenario {
+                    0 => {
+                        assert_eq!(e.cancel(101, 44).unwrap().finish, Finish::Cancel);
+                        102
+                    }
+                    1 => {
+                        e.invalidate(101, true);
+                        assert!(e.restart(101));
+                        102
+                    }
+                    2 => 2100,
+                    _ => {
+                        e.disconnect();
+                        102
+                    }
+                };
+                assert!(e.cache_plan(id, verdict, now).is_none());
+                assert_eq!(
+                    e.verdict_with_work(id, verdict, now, &mut work, &mut bandwidth),
+                    Err(VerdictError::NotFound)
+                );
+                if scenario != 0 {
+                    assert_eq!(
+                        e.take_due(now),
+                        Some(Action {
+                            nbl: 1,
+                            finish: Finish::Drop,
+                        })
+                    );
                 }
-                1 => {
-                    e.invalidate(101, true);
-                    assert!(e.restart(101));
-                    102
-                }
-                _ => 2100,
-            };
-            let mut work = CacheWork::prepare(e.cache_plan(id, Verdict::PermanentAccept, now));
-            assert_eq!(
-                e.verdict_with_work(id, Verdict::PermanentAccept, now, &mut work, &mut bandwidth,),
-                Err(VerdictError::NotFound)
-            );
-            if scenario != 0 {
-                assert!(e.take_due(now).is_some());
+                assert_eq!(e.pending_count(), 0);
+                assert_eq!(e.cache_counts(), (0, 0));
+                assert_eq!(e.cache_candidates(), 0);
             }
-            assert_eq!(e.pending_count(), 0);
-            assert_eq!(e.cache_candidates(), 0);
         }
     }
 
@@ -3710,18 +3736,85 @@ mod tests {
 
     #[test]
     fn temporary_verdict_never_caches_and_duplicate_rejected() {
-        let mut e = engine();
-        let k = 101;
-        let id = submit(&mut e, k, 1);
-        assert_eq!(
-            e.verdict(id, Verdict::Accept, 101).unwrap().finish,
-            Finish::Allow
-        );
-        assert_eq!(
-            e.verdict(id, Verdict::Drop, 102),
-            Err(VerdictError::NotFound)
-        );
-        let _ = submit(&mut e, k, 2);
+        for (verdict, finish) in [
+            (Verdict::Accept, Finish::Allow),
+            (Verdict::Block, Finish::Block),
+            (Verdict::Drop, Finish::Drop),
+        ] {
+            let mut e = engine();
+            let id = submit(&mut e, 101, 1);
+            assert_eq!(e.verdict(id, verdict, 101), Ok(Action { nbl: 1, finish }));
+            for stale_id in [id, 0, u64::MAX] {
+                for permanent in [
+                    Verdict::PermanentAccept,
+                    Verdict::PermanentBlock,
+                    Verdict::PermanentDrop,
+                ] {
+                    assert_eq!(
+                        e.verdict(stale_id, permanent, 102),
+                        Err(VerdictError::NotFound)
+                    );
+                }
+            }
+            assert_eq!(e.cache_counts(), (0, 0));
+            assert_eq!(e.stats().allowed, u64::from(verdict.allows()));
+            assert_eq!(e.stats().dropped, u64::from(!verdict.allows()));
+            let _ = submit(&mut e, 101, 2);
+        }
+    }
+    #[test]
+    fn permanent_block_and_drop_share_both_directions_but_not_protocol_tables() {
+        for ipv6 in [false, true] {
+            for initial_path in [NdisPath::Send, NdisPath::Receive] {
+                for blocked_protocol in [6, 17] {
+                    let mut e = engine();
+                    e.read(&mut [0; MAX_LOG_RECORD]);
+                    for protocol in [6, 17] {
+                        let (verdict, finish) = if protocol == blocked_protocol {
+                            (Verdict::PermanentBlock, Finish::Block)
+                        } else {
+                            (Verdict::PermanentDrop, Finish::Drop)
+                        };
+                        let outbound = cache_packet(ipv6, protocol, 40000);
+                        let mut inbound = outbound;
+                        core::mem::swap(&mut inbound.flow.source, &mut inbound.flow.destination);
+                        core::mem::swap(
+                            &mut inbound.flow.source_port,
+                            &mut inbound.flow.destination_port,
+                        );
+                        inbound.orient(NdisPath::Send);
+                        let initial = if initial_path == NdisPath::Send {
+                            inbound
+                        } else {
+                            outbound
+                        };
+                        let Submission::Pending(id) =
+                            e.submit(101, initial, 1, None, 100, record(&initial))
+                        else {
+                            panic!("another protocol must not answer this tuple");
+                        };
+                        assert_eq!(e.verdict(id, verdict, 101), Ok(Action { nbl: 1, finish }));
+                        let stale = if verdict.blocks() {
+                            Verdict::PermanentDrop
+                        } else {
+                            Verdict::PermanentBlock
+                        };
+                        assert_eq!(e.verdict(id, stale, 102), Err(VerdictError::NotFound));
+                        for (nbl, p) in [(2, outbound), (3, inbound)] {
+                            assert!(!e.wants_event(101, &p, 103));
+                            assert_eq!(e.preflight(101, &p, nbl, 103), Err(Action { nbl, finish }));
+                        }
+                    }
+                    assert_eq!(e.cache_counts(), if ipv6 { (0, 2) } else { (2, 0) });
+                    assert_eq!(e.stats().cache_hits, 4);
+                    assert_eq!(e.stats().dropped, 6);
+                    assert_eq!(e.stats().allowed, 0);
+                    assert_eq!(e.bandwidth_count, 0);
+                    assert_eq!(e.pending_count(), 0);
+                    assert!(!e.has_events());
+                }
+            }
+        }
     }
     #[test]
     fn timeout_and_disconnect_are_bounded_and_clear_cache() {
@@ -4151,7 +4244,8 @@ mod tests {
             for ipv6 in [false, true] {
                 for (verdict, finish) in [
                     (Verdict::PermanentAccept, Finish::Allow),
-                    (Verdict::PermanentBlock, Finish::Drop),
+                    (Verdict::PermanentBlock, Finish::Block),
+                    (Verdict::PermanentDrop, Finish::Drop),
                 ] {
                     let mut e = engine();
                     e.configure(2000, 1000, true);
@@ -4170,10 +4264,20 @@ mod tests {
                         e.cached_loopback_with_work(102, &receive, 102, &mut work),
                         None
                     );
+                    let mut other_protocol = receive;
+                    other_protocol.flow.protocol = if protocol == 6 { 17 } else { 6 };
+                    other_protocol.connection.protocol = other_protocol.flow.protocol;
+                    assert_eq!(
+                        e.cached_loopback_with_work(101, &other_protocol, 102, &mut work),
+                        None
+                    );
                     assert_eq!(
                         e.cached_loopback_with_work(101, &receive, 102, &mut work),
                         Some(finish)
                     );
+                    assert_eq!(e.stats().cache_hits, 1);
+                    assert_eq!(e.stats().allowed, if verdict.allows() { 2 } else { 0 });
+                    assert_eq!(e.stats().dropped, if verdict.allows() { 0 } else { 2 });
                     let mut uncacheable = receive;
                     uncacheable.cacheable = false;
                     assert_eq!(
@@ -4184,8 +4288,9 @@ mod tests {
                         e.cached_loopback_with_work(101, &send, 103, &mut work),
                         None
                     );
+                    let expiry = if verdict.allows() { 1102 } else { 1101 };
                     assert_eq!(
-                        e.cached_loopback_with_work(101, &receive, 1102, &mut work),
+                        e.cached_loopback_with_work(101, &receive, expiry, &mut work),
                         None
                     );
                     e.disconnect();
@@ -4463,29 +4568,45 @@ mod tests {
         assert!(e.wants_event(k, &p, u64::MAX));
     }
     #[test]
-    fn ttl_expiry_requires_a_new_decision() {
-        for verdict in [Verdict::PermanentBlock, Verdict::PermanentDrop] {
+    fn block_and_drop_fixed_ttl_expires_despite_bidirectional_hits() {
+        for (verdict, finish) in [
+            (Verdict::PermanentBlock, Finish::Block),
+            (Verdict::PermanentDrop, Finish::Drop),
+        ] {
             for protocol in [6, 17] {
-                let mut e = engine();
-                let mut p = packet();
-                p.flow.protocol = protocol;
-                p.connection.protocol = protocol;
-                let k = 101;
-                let Submission::Pending(id) = e.submit(k, p, 1, None, 100, record(&p)) else {
-                    panic!();
-                };
-                e.verdict(id, verdict, 101).unwrap();
-                assert!(matches!(
-                    e.submit(k, p, 2, None, 60100, None),
-                    Submission::Finish(Action {
-                        finish: Finish::Drop,
-                        ..
-                    })
-                ));
-                assert!(matches!(
-                    e.submit(k, p, 3, None, 60101, record(&p)),
-                    Submission::Pending(_)
-                ));
+                for ipv6 in [false, true] {
+                    let mut e = engine();
+                    e.configure(2000, 1000, true);
+                    let outbound = cache_packet(ipv6, protocol, 40000);
+                    let mut inbound = outbound;
+                    core::mem::swap(&mut inbound.flow.source, &mut inbound.flow.destination);
+                    core::mem::swap(
+                        &mut inbound.flow.source_port,
+                        &mut inbound.flow.destination_port,
+                    );
+                    inbound.orient(NdisPath::Send);
+                    let Submission::Pending(id) =
+                        e.submit(101, outbound, 1, None, 100, record(&outbound))
+                    else {
+                        panic!("expected initial decision");
+                    };
+                    assert_eq!(e.verdict(id, verdict, 101), Ok(Action { nbl: 1, finish }));
+                    for (nbl, p, now) in [(2, inbound, 1099), (3, outbound, 1100)] {
+                        assert_eq!(
+                            e.submit(101, p, nbl, None, now, None),
+                            Submission::Finish(Action { nbl, finish })
+                        );
+                    }
+                    for p in [inbound, outbound] {
+                        assert!(e.wants_event(101, &p, 1101));
+                        assert!(e.preflight(101, &p, 4, 1101).is_ok());
+                    }
+                    assert!(matches!(
+                        e.submit(101, inbound, 4, None, 1101, record(&inbound)),
+                        Submission::Pending(_)
+                    ));
+                    assert_eq!(e.stats().cache_hits, 2);
+                }
             }
         }
     }

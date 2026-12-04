@@ -31,9 +31,9 @@ unsafe extern "system" fn os_feature(feature: u32) -> u8 {
 unsafe extern "system" fn initialize(driver: *mut c_void, registry: *mut c_void) -> i32 {
     INITIALIZED.fetch_add(1, Ordering::SeqCst);
     if driver as usize == DRIVER && registry as usize == REGISTRY {
-        wdk::FWX_WDK_STATUS_SUCCESS as i32
+        wdk::FWX_WDK_STATUS_SUCCESS
     } else {
-        wdk::FWX_WDK_STATUS_INVALID_PARAMETER as i32
+        wdk::FWX_WDK_STATUS_INVALID_PARAMETER
     }
 }
 
@@ -154,14 +154,14 @@ fn any_missing_system_feature_rejects_without_initialization() {
 fn supported_features_forward_arguments_and_preserve_initialization_status() {
     let _guard = SERIAL.lock().unwrap();
     reset(ALL_OS_FEATURES);
-    assert_eq!(invoke(with_sse42), wdk::FWX_WDK_STATUS_SUCCESS as i32);
+    assert_eq!(invoke(with_sse42), wdk::FWX_WDK_STATUS_SUCCESS);
     assert_eq!(OS_QUERIED.load(Ordering::SeqCst), ALL_OS_FEATURES);
     assert_eq!(INITIALIZED.load(Ordering::SeqCst), 1);
 
     reset(ALL_OS_FEATURES);
     // SAFETY: The test initializer does not dereference either argument.
     let status = unsafe { check_rbx(with_sse42, core::ptr::null_mut(), core::ptr::null_mut()) };
-    assert_eq!(status, wdk::FWX_WDK_STATUS_INVALID_PARAMETER as i32);
+    assert_eq!(status, wdk::FWX_WDK_STATUS_INVALID_PARAMETER);
     assert_eq!(OS_QUERIED.load(Ordering::SeqCst), ALL_OS_FEATURES);
     assert_eq!(INITIALIZED.load(Ordering::SeqCst), 1);
 }

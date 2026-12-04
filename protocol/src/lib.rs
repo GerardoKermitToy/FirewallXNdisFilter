@@ -64,6 +64,10 @@ impl Verdict {
     pub const fn allows(self) -> bool {
         matches!(self, Self::Accept | Self::PermanentAccept)
     }
+    /// True only for explicit block verdicts, never silent drops or fallback.
+    pub const fn blocks(self) -> bool {
+        matches!(self, Self::Block | Self::PermanentBlock)
+    }
     pub const fn permanent(self) -> bool {
         matches!(
             self,
@@ -626,6 +630,21 @@ mod tests {
         let b = [1, 1, 0, 0, 0, 0, 0, 0, 0, 3, 4, 5, 6, 7];
         assert_eq!(validate_commands(&b), Ok(()));
         assert_eq!(validate_commands(&b[..9]), Err(Error::Malformed));
+    }
+    #[test]
+    fn verdict_actions_distinguish_explicit_blocks_from_silent_drops() {
+        for (verdict, allows, blocks, permanent) in [
+            (Verdict::Accept, true, false, false),
+            (Verdict::PermanentAccept, true, false, true),
+            (Verdict::Block, false, true, false),
+            (Verdict::PermanentBlock, false, true, true),
+            (Verdict::Drop, false, false, false),
+            (Verdict::PermanentDrop, false, false, true),
+        ] {
+            assert_eq!(verdict.allows(), allows);
+            assert_eq!(verdict.blocks(), blocks);
+            assert_eq!(verdict.permanent(), permanent);
+        }
     }
     #[test]
     fn command_batches_above_64_kib_validate_the_entire_suffix() {

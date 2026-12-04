@@ -33,6 +33,8 @@ mod native_local_address;
 #[cfg(feature = "native-wdk")]
 mod native_packet;
 mod packet_snapshot;
+#[cfg(feature = "native-wdk")]
+mod reject_packet;
 mod send_guard;
 mod transit_packet;
 #[cfg(feature = "native-wdk")]
@@ -176,6 +178,8 @@ fn finish_value(finish: Finish) -> u32 {
         Finish::Allow => 0,
         Finish::Drop => 1,
         Finish::Cancel => 2,
+        // 3 is reserved for the classifier's mixed-NBL split result.
+        Finish::Block => 4,
     }
 }
 fn finish_code(finish: Finish) -> i32 {

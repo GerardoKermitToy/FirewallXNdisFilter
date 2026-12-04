@@ -86,7 +86,11 @@ fn colliding_wraparound_groups_cover_full_table_and_reuse_tombstones() {
                 let entry = |n| Entry {
                     tuple: Tuple::from_connection(&connection(N == 16, n)),
                     expires: 60000,
-                    allow: n % 2 == 0,
+                    action: match n % 3 {
+                        0 => Allow,
+                        1 => Block,
+                        _ => Drop,
+                    },
                 };
                 let calls = ALLOCATIONS.with(Cell::get);
                 // Intentionally fill beyond the cache's 75% admission threshold:
@@ -161,7 +165,7 @@ fn invalid_or_overflowed_layouts_fail_before_allocator_call() {
 fn randomized_cache_churn_matches_standard_map_verdicts_and_ttl() {
     fn check(ipv6: bool) {
         let mut cache = caches();
-        let mut expected = std::collections::HashMap::<(u8, u32), (bool, u64)>::new();
+        let mut expected = std::collections::HashMap::<(u8, u32), (CachedAction, u64)>::new();
         let mut random = 0x4859564341434845u64;
         for now in 1..=20000u64 {
             random ^= random << 13;
@@ -174,34 +178,38 @@ fn randomized_cache_churn_matches_standard_map_verdicts_and_ttl() {
             c.protocol = protocol;
             match random % 7 {
                 0..=2 => {
-                    let allow = random & 0x100 != 0;
+                    let action = match (random >> 8) % 3 {
+                        0 => Allow,
+                        1 => Block,
+                        _ => Drop,
+                    };
                     let expires = now + 1000;
                     let plan = locked(|| cache.plan(&c));
                     let mut work = CacheWork::prepare(plan);
                     assert!(locked(|| cache.insert(
                         &c,
-                        Decision { allow, expires },
+                        Decision { action, expires },
                         now,
                         &mut work
                     )));
-                    expected.insert(key, (allow, expires));
+                    expected.insert(key, (action, expires));
                 }
                 3..=4 => {
-                    let wanted = expected.get_mut(&key).and_then(|(allow, expires)| {
+                    let wanted = expected.get_mut(&key).and_then(|(action, expires)| {
                         if *expires <= now {
                             return None;
                         }
-                        if *allow {
+                        if *action == Allow {
                             *expires = now + 1000;
                         }
-                        Some(*allow)
+                        Some(*action)
                     });
                     assert_eq!(locked(|| cache.apply(&c, now, 1000)), wanted);
                 }
                 5 => {
                     let wanted = expected
                         .get(&key)
-                        .and_then(|(allow, expires)| (*expires > now).then_some(*allow));
+                        .and_then(|(action, expires)| (*expires > now).then_some(*action));
                     assert_eq!(locked(|| cache.get(&c, now)), wanted);
                 }
                 _ => {
@@ -219,7 +227,7 @@ fn randomized_cache_churn_matches_standard_map_verdicts_and_ttl() {
             for id in 0..1024 {
                 let wanted = expected
                     .get(&(protocol, id))
-                    .and_then(|(allow, expires)| (*expires > 20000).then_some(*allow));
+                    .and_then(|(action, expires)| (*expires > 20000).then_some(*action));
                 let mut c = connection(ipv6, id);
                 c.protocol = protocol;
                 assert_eq!(cache.get(&c, 20000), wanted);

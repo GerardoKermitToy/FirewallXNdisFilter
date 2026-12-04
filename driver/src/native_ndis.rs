@@ -16,11 +16,15 @@ use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 
 #[cfg(not(test))]
+use crate::native_local_address as address_inventory;
+#[cfg(not(test))]
 use crate::{self as policy, wdk as api};
 #[cfg(test)]
 use tests::calls as api;
 #[cfg(test)]
 use tests::calls as policy;
+#[cfg(test)]
+use tests::calls as address_inventory;
 
 #[cfg(test)]
 #[path = "native_ndis_tests.rs"]
@@ -28,7 +32,11 @@ mod tests;
 
 const MAX_STAGING_ATTEMPTS: u32 = 8;
 const FINISH_CANCEL: u32 = 2;
+const FINISH_BLOCK: u32 = 4;
 const CLASSIFY_SPLIT: i32 = 3;
+// Bound ICMP error generation per adapter without a timer or packet-path allocation.
+const ICMP_WINDOW_MS: u64 = 1000;
+const ICMP_PER_WINDOW: u32 = 100;
 
 /// The original NBL stays untouched. Cloned NB/MDL descriptors are restored to
 /// their intermediate clone and freed after all wrappers finish. The builder
@@ -412,6 +420,127 @@ unsafe fn finish_split_child(nbl: PNET_BUFFER_LIST, status: NDIS_STATUS, flags: 
     }
 }
 
+/// Reply in the opposite NDIS direction on the observed adapter/port. The
+/// original's active reference protects adapter/pools across allocation and
+/// inline completions; each admitted reply holds a separate reference until its
+/// own completion/return. Admission and the ICMP limiter share the pause gate.
+unsafe fn respond_block(nbl: PNET_BUFFER_LIST) {
+    unsafe {
+        let context = packet::packet_context(nbl);
+        let a = (*context).adapter.cast::<Adapter>();
+        if !packet::response_metadata_supported(nbl, nbl_info_count(FILTER_NDIS_VERSION)) {
+            return;
+        }
+        ndis_lock(addr_of_mut!((*a).lock));
+        let running = (*a).running != 0;
+        ndis_unlock(addr_of_mut!((*a).lock));
+        if !running {
+            return;
+        }
+        let port = (*context).port;
+        let direction = if (*context).direction == SEND {
+            RECEIVE
+        } else {
+            SEND
+        };
+        let offload = packet::snapshot_offload(nbl) != 0;
+        let vlan = (*nbl).NetBufferListInfo[Ieee8021QNetBufferListInfo as usize];
+        let mut scratch = alloc::vec![0; crate::reject_packet::SNAPSHOT];
+        let mut nb = packet::first_nb(nbl);
+        while !nb.is_null() {
+            let next = packet::next_nb(nb);
+            let length = packet::data_length(nb) as usize;
+            let copied = length.min(scratch.len());
+            let view = packet::response_view(nb, &mut scratch[..copied]);
+            let Some(response) =
+                view.and_then(|data| crate::reject_packet::build(data, length, offload))
+            else {
+                nb = next;
+                continue;
+            };
+            // Directed broadcasts are known only from actual NETIO prefixes.
+            // Reversing a source into a broadcast destination must not emit a reply;
+            // stale/unavailable inventory is not proof of a unicast destination.
+            if !response.ipv6
+                && address_inventory::lookup_v4([0; 4], response.target_v4)
+                    != crate::native_local_address::LocalMatch::Transit
+            {
+                nb = next;
+                continue;
+            }
+            let mut qpc = 0;
+            let now = if response.tcp {
+                0
+            } else {
+                api::KeQueryInterruptTimePrecise(&mut qpc) / 10000
+            };
+            ndis_lock(addr_of_mut!((*a).lock));
+            if !response.tcp && now.saturating_sub((*a).icmp_window_ms) >= ICMP_WINDOW_MS {
+                (*a).icmp_window_ms = now;
+                (*a).icmp_responses = 0;
+            }
+            let admitted =
+                (*a).running != 0 && (response.tcp || (*a).icmp_responses < ICMP_PER_WINDOW);
+            if admitted {
+                if !response.tcp {
+                    (*a).icmp_responses += 1;
+                }
+                retain_active_locked(a);
+            }
+            ndis_unlock(addr_of_mut!((*a).lock));
+            if !admitted {
+                nb = next;
+                continue;
+            }
+            let reply = packet::allocate_response(
+                (*a).filter,
+                (*a).nbl_pool,
+                (*a).nb_pool,
+                &response.bytes,
+            );
+            (*reply).NblFlags = if response.ipv6 {
+                NDIS_NBL_FLAGS_IS_IPV6
+            } else {
+                NDIS_NBL_FLAGS_IS_IPV4
+            } | if response.tcp {
+                NDIS_NBL_FLAGS_IS_TCP
+            } else {
+                0
+            };
+            ptr::write_bytes(
+                addr_of_mut!((*reply).NetBufferListInfo).cast::<PVOID>(),
+                0,
+                nbl_info_count(FILTER_NDIS_VERSION) as usize,
+            );
+            (*reply).__bindgen_anon_2.Status = FWX_WDK_NDIS_SUCCESS as NDIS_STATUS;
+            (*reply).NetBufferListInfo[Ieee8021QNetBufferListInfo as usize] = vlan;
+            let owned = packet::allocate_packet_context(reply);
+            (*owned).adapter = a.cast();
+            (*owned).port = port;
+            (*owned).direction = direction;
+            (*owned).owner = packet::OWNER_RESPONSE;
+            (*owned).forwarded = 1;
+            // No locks held; upper/lower can return/free the reply inline.
+            if direction == SEND {
+                let flags = if api::KeGetCurrentIrql() == DISPATCH_LEVEL as u8 {
+                    NDIS_SEND_FLAGS_DISPATCH_LEVEL
+                } else {
+                    0
+                };
+                api::NdisFSendNetBufferLists((*a).filter, reply, port, flags);
+            } else {
+                let flags = if api::KeGetCurrentIrql() == DISPATCH_LEVEL as u8 {
+                    NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL
+                } else {
+                    0
+                };
+                api::NdisFIndicateReceiveNetBufferLists((*a).filter, reply, port, 1, flags);
+            }
+            nb = next;
+        }
+    }
+}
+
 /// Finish one claimed NBL. Publishing a pending NBL transfers its ownership to
 /// policy; the classifier must not inspect it after that publication.
 #[unsafe(no_mangle)]
@@ -448,6 +577,9 @@ pub(super) unsafe extern "C" fn fwx_finish(nbl_address: usize, finish: u32) {
                 api::NdisFIndicateReceiveNetBufferLists((*a).filter, nbl, port, 1, flags);
             }
             return;
+        }
+        if finish == FINISH_BLOCK {
+            respond_block(nbl);
         }
         if unlikely(!(*context).split.is_null()) {
             let status = if send && finish == FINISH_CANCEL {
@@ -826,7 +958,7 @@ pub(super) unsafe extern "C" fn send_complete(
             packet::set_next_nbl(nbl, null_mut());
             let owned = packet::packet_context(nbl);
             if (*owned).adapter != a.cast()
-                || (*owned).owner != packet::OWNER_NDIS
+                || !matches!((*owned).owner, packet::OWNER_NDIS | packet::OWNER_RESPONSE)
                 || (*owned).forwarded == 0
                 || (*owned).direction != SEND
             {
@@ -839,7 +971,10 @@ pub(super) unsafe extern "C" fn send_complete(
             ) {
                 policy::FwxSendFailure((*a).interface_index, status);
             }
-            if unlikely(!(*owned).split.is_null()) {
+            if (*owned).owner == packet::OWNER_RESPONSE {
+                packet::free_response(nbl);
+                release_active(a, 1);
+            } else if unlikely(!(*owned).split.is_null()) {
                 finish_split_child(nbl, status, Some(flags));
             } else {
                 packet::free_packet_context(nbl);
@@ -955,13 +1090,16 @@ pub(super) unsafe extern "C" fn return_receive(
             packet::set_next_nbl(nbl, null_mut());
             let owned = packet::packet_context(nbl);
             if (*owned).adapter != a.cast()
-                || (*owned).owner != packet::OWNER_NDIS
+                || !matches!((*owned).owner, packet::OWNER_NDIS | packet::OWNER_RESPONSE)
                 || (*owned).forwarded == 0
                 || (*owned).direction != RECEIVE
             {
                 fwx_bugcheck();
             }
-            if unlikely(!(*owned).split.is_null()) {
+            if (*owned).owner == packet::OWNER_RESPONSE {
+                packet::free_response(nbl);
+                release_active(a, 1);
+            } else if unlikely(!(*owned).split.is_null()) {
                 finish_split_child(nbl, FWX_WDK_NDIS_SUCCESS as NDIS_STATUS, Some(flags));
             } else {
                 packet::free_packet_context(nbl);

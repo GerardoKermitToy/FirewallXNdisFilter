@@ -38,8 +38,20 @@ enum Event {
     Pnp,
 }
 
+#[derive(Debug)]
+struct ResponseRecord {
+    nbl: usize,
+    direction: u32,
+    port: NDIS_PORT_NUMBER,
+    vlan: usize,
+    bytes: Vec<u8>,
+}
+
 struct State {
     events: Vec<Event>,
+    responses: Vec<ResponseRecord>,
+    now_ms: u64,
+    response_target: crate::native_local_address::LocalMatch,
     allocations: BTreeMap<usize, (Layout, u32)>,
     allocation_attempts: usize,
     fail_at: Option<usize>,
@@ -87,6 +99,9 @@ impl Default for State {
     fn default() -> Self {
         Self {
             events: Vec::new(),
+            responses: Vec::new(),
+            now_ms: 1000,
+            response_target: crate::native_local_address::LocalMatch::Transit,
             allocations: BTreeMap::new(),
             allocation_attempts: 0,
             fail_at: None,
@@ -284,14 +299,70 @@ impl Source {
             nbl,
         }
     }
+    fn packet(ipv6: bool, tcp: bool) -> Self {
+        let mut source = Self::new();
+        source.data = crate::reject_packet::tests::frame(ipv6, tcp, 10);
+        source._mdl.MappedSystemVa = source.data.as_mut_ptr().cast();
+        source._mdl.ByteCount = source.data.len() as u32;
+        source
+            ._nb
+            .__bindgen_anon_1
+            .__bindgen_anon_1
+            .__bindgen_anon_1
+            .DataLength = source.data.len() as u32;
+        source
+    }
+}
+
+unsafe fn record_response(nbl: PNET_BUFFER_LIST, port: NDIS_PORT_NUMBER, direction: u32) {
+    unsafe {
+        let context = packet::packet_context(nbl);
+        if (*context).owner != packet::OWNER_RESPONSE {
+            return;
+        }
+        assert_eq!((*context).direction, direction);
+        assert_eq!((*nbl).SourceHandle as usize, 0x303);
+        let nb = packet::first_nb(nbl);
+        let mdl = packet::first_mdl(nb);
+        let bytes = core::slice::from_raw_parts(
+            (*mdl).MappedSystemVa.cast::<u8>(),
+            (*mdl).ByteCount as usize,
+        )
+        .to_vec();
+        for (i, &info) in (*nbl).NetBufferListInfo.iter().enumerate() {
+            if i != Ieee8021QNetBufferListInfo as usize {
+                assert!(info.is_null(), "source metadata leaked into response");
+            }
+        }
+        state(|s| {
+            s.responses.push(ResponseRecord {
+                nbl: nbl as usize,
+                direction,
+                port,
+                vlan: (*nbl).NetBufferListInfo[Ieee8021QNetBufferListInfo as usize] as usize,
+                bytes,
+            })
+        });
+    }
 }
 
 #[allow(non_snake_case)]
 pub(super) mod calls {
     use super::*;
 
+    pub(crate) fn lookup_v4(
+        source: [u8; 4],
+        _: [u8; 4],
+    ) -> crate::native_local_address::LocalMatch {
+        assert_eq!(source, [0; 4]);
+        state(|s| s.response_target)
+    }
     pub(crate) unsafe fn KeGetCurrentIrql() -> KIRQL {
         state(|s| s.irql)
+    }
+    pub(crate) unsafe fn KeQueryInterruptTimePrecise(qpc: *mut ULONG64) -> ULONG64 {
+        unsafe { *qpc = 0 };
+        state(|s| s.now_ms * 10000)
     }
     pub(crate) unsafe fn KeInitializeSpinLock(lock: PKSPIN_LOCK) {
         unsafe {
@@ -485,10 +556,11 @@ pub(super) mod calls {
     pub(crate) unsafe fn NdisFSendNetBufferLists(
         _: NDIS_HANDLE,
         nbl: PNET_BUFFER_LIST,
-        _: NDIS_PORT_NUMBER,
+        port: NDIS_PORT_NUMBER,
         flags: ULONG,
     ) {
         assert_unlocked();
+        unsafe { record_response(nbl, port, SEND) };
         let (inline, a, pause, extra_flags) = state(|s| {
             s.events.push(Event::Send(nbl as usize, flags));
             (
@@ -543,6 +615,9 @@ pub(super) mod calls {
         flags: ULONG,
     ) {
         assert_unlocked();
+        if flags & NDIS_RECEIVE_FLAGS_RESOURCES == 0 {
+            unsafe { record_response(nbl, port, RECEIVE) };
+        }
         let (inline, a, pause, extra_flags) = state(|s| {
             if flags & NDIS_RECEIVE_FLAGS_RESOURCES != 0 {
                 s.events
@@ -825,6 +900,531 @@ pub(super) mod calls {
                 fwx_finish(n, 2);
             }
         }
+    }
+}
+
+#[test]
+fn block_replies_reverse_ndis_path_and_own_only_their_storage() {
+    for original_direction in [SEND, RECEIVE] {
+        for ipv6 in [false, true] {
+            for tcp in [false, true] {
+                let f = Fixture::new();
+                let mut a = f.adapter();
+                let mut source = Source::packet(ipv6, tcp);
+                let before = source.data.clone();
+                let original = (&mut *source.nbl as *mut NET_BUFFER_LIST) as usize;
+                source.nbl.NetBufferListInfo[Ieee8021QNetBufferListInfo as usize] =
+                    0x1234usize as PVOID;
+                state(|s| {
+                    s.classify_result = FINISH_BLOCK as i32;
+                    s.irql = DISPATCH_LEVEL as u8;
+                });
+                unsafe {
+                    start(&mut *a);
+                    if original_direction == SEND {
+                        send(
+                            (&mut *a as *mut Adapter).cast(),
+                            &mut *source.nbl,
+                            7,
+                            NDIS_SEND_FLAGS_CHECK_FOR_LOOPBACK,
+                        );
+                    } else {
+                        receive(
+                            (&mut *a as *mut Adapter).cast(),
+                            &mut *source.nbl,
+                            7,
+                            1,
+                            NDIS_RECEIVE_FLAGS_SINGLE_ETHER_TYPE,
+                        );
+                    }
+                    assert_eq!(a.active, 0);
+                    assert!(source.nbl.Context.is_null());
+                    stop(&mut *a);
+                }
+                assert_eq!(source.data, before);
+                state(|s| {
+                    assert_eq!(s.responses.len(), 1);
+                    let reply = &s.responses[0];
+                    assert_ne!(reply.nbl, original);
+                    assert_eq!(
+                        reply.direction,
+                        if original_direction == SEND {
+                            RECEIVE
+                        } else {
+                            SEND
+                        }
+                    );
+                    assert_eq!((reply.port, reply.vlan), (7, 0x1234));
+                    assert_eq!(&reply.bytes[..6], &before[6..12]);
+                    assert_eq!(&reply.bytes[6..12], &before[..6]);
+                    assert!(!s.events.iter().any(|e| matches!(e, Event::Complete(n, _, _) | Event::Return(n, _) if *n == reply.nbl)));
+                    assert_eq!(s.events.iter().filter(|e| matches!(e, Event::Complete(n, _, _) | Event::Return(n, _) if *n == original)).count(), 1);
+                    assert!(s.events.iter().any(|e| matches!(e, Event::Send(n, f) | Event::Indicate(n, f) if *n == reply.nbl && *f == NDIS_SEND_FLAGS_DISPATCH_LEVEL)));
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn wsl_switch_provenance_does_not_suppress_or_leak_into_block_replies() {
+    for direction in [SEND, RECEIVE] {
+        for ipv6 in [false, true] {
+            for tcp in [false, true] {
+                for (reserved, detail) in
+                    [(1usize, 0usize), (0, 0x2550000020000), (1, 0x2550000020000)]
+                {
+                    let f = Fixture::new();
+                    let mut a = f.adapter();
+                    let mut source = Source::packet(ipv6, tcp);
+                    let before = source.data.clone();
+                    // WSL host-vNIC receives carry these even though this is an
+                    // ordinary Ethernet LWF. The opaque pointer is deliberately
+                    // unreadable: neither field may be dereferenced or copied.
+                    source.nbl.NetBufferListInfo[SwitchForwardingReserved as usize] =
+                        reserved as PVOID;
+                    source.nbl.NetBufferListInfo[SwitchForwardingDetail as usize] = detail as PVOID;
+                    state(|s| s.classify_result = -1);
+                    unsafe {
+                        start(&mut *a);
+                        if direction == SEND {
+                            send((&mut *a as *mut Adapter).cast(), &mut *source.nbl, 0, 0);
+                        } else {
+                            receive((&mut *a as *mut Adapter).cast(), &mut *source.nbl, 0, 1, 0);
+                        }
+                        let pending = state(|s| s.pending.remove(0));
+                        fwx_finish(pending, FINISH_BLOCK);
+                        assert_eq!(a.active, 0);
+                        assert!(source.nbl.Context.is_null());
+                        stop(&mut *a);
+                    }
+                    assert_eq!(source.data, before);
+                    assert_eq!(
+                        source.nbl.NetBufferListInfo[SwitchForwardingReserved as usize] as usize,
+                        reserved
+                    );
+                    assert_eq!(
+                        source.nbl.NetBufferListInfo[SwitchForwardingDetail as usize] as usize,
+                        detail
+                    );
+                    // record_response also rejects every copied OOB except VLAN.
+                    state(|s| {
+                        assert_eq!(
+                            s.responses.len(),
+                            1,
+                            "direction={direction}, ipv6={ipv6}, tcp={tcp}, reserved={reserved:#x}, detail={detail:#x}"
+                        )
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn receive_provenance_does_not_suppress_or_leak_into_block_replies() {
+    for ipv6 in [false, true] {
+        for tcp in [false, true] {
+            for (wfp, original_index) in [(1usize, 0usize), (0, 21), (1, 21)] {
+                let f = Fixture::new();
+                let mut a = f.adapter();
+                let mut source = Source::packet(ipv6, tcp);
+                let before = source.data.clone();
+                // Ordinary Ethernet receives carry an opaque WFP context and an
+                // original ifIndex. Neither belongs to the independent reply.
+                source.nbl.NetBufferListInfo[WfpNetBufferListInfo as usize] = wfp as PVOID;
+                source.nbl.NetBufferListInfo[NblOriginalInterfaceIfIndex as usize] =
+                    original_index as PVOID;
+                state(|s| s.classify_result = -1);
+                unsafe {
+                    start(&mut *a);
+                    receive((&mut *a as *mut Adapter).cast(), &mut *source.nbl, 0, 1, 0);
+                    let pending = state(|s| s.pending.remove(0));
+                    fwx_finish(pending, FINISH_BLOCK);
+                    assert_eq!(a.active, 0);
+                    assert!(source.nbl.Context.is_null());
+                    stop(&mut *a);
+                }
+                assert_eq!(source.data, before);
+                assert_eq!(
+                    source.nbl.NetBufferListInfo[WfpNetBufferListInfo as usize] as usize,
+                    wfp
+                );
+                assert_eq!(
+                    source.nbl.NetBufferListInfo[NblOriginalInterfaceIfIndex as usize] as usize,
+                    original_index
+                );
+                // record_response asserts all response OOB except VLAN is zero.
+                state(|s| {
+                    assert_eq!(
+                        s.responses.len(),
+                        1,
+                        "ipv6={ipv6}, tcp={tcp}, wfp={wfp:#x}, original_index={original_index}"
+                    )
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn send_wfp_contexts_remain_unsupported_for_block_replies() {
+    assert_eq!(NblOriginalInterfaceIfIndex, NblReAuthWfpFlowContext);
+    for ipv6 in [false, true] {
+        for tcp in [false, true] {
+            for slot in [WfpNetBufferListInfo, NblReAuthWfpFlowContext] {
+                let f = Fixture::new();
+                let mut a = f.adapter();
+                let mut source = Source::packet(ipv6, tcp);
+                source.nbl.NetBufferListInfo[slot as usize] = 1usize as PVOID;
+                unsafe {
+                    start(&mut *a);
+                    let nbl = create_ndis_packet(&mut *a, &mut *source.nbl, 0, 0, SEND).unwrap();
+                    fwx_finish(nbl as usize, FINISH_BLOCK);
+                    assert_eq!(a.active, 0);
+                    stop(&mut *a);
+                }
+                assert_eq!(source.nbl.NetBufferListInfo[slot as usize] as usize, 1);
+                state(|s| {
+                    assert!(
+                        s.responses.is_empty(),
+                        "ipv6={ipv6}, tcp={tcp}, slot={slot}"
+                    )
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn block_replies_still_reject_unsupported_security_and_packet_metadata() {
+    for direction in [SEND, RECEIVE] {
+        for slot in [
+            MediaSpecificInformation,
+            IPsecOffloadV2NetBufferListInfo,
+            IPsecOffloadV2TunnelNetBufferListInfo,
+            IPsecOffloadV2HeaderNetBufferListInfo,
+            MediaSpecificInformationEx,
+            VirtualSubnetInfo,
+        ] {
+            let f = Fixture::new();
+            let mut a = f.adapter();
+            let mut source = Source::packet(false, true);
+            source.nbl.NetBufferListInfo[slot as usize] = 1usize as PVOID;
+            unsafe {
+                start(&mut *a);
+                let nbl = create_ndis_packet(&mut *a, &mut *source.nbl, 0, 0, direction).unwrap();
+                fwx_finish(nbl as usize, FINISH_BLOCK);
+                assert_eq!(a.active, 0);
+                stop(&mut *a);
+            }
+            state(|s| assert!(s.responses.is_empty(), "direction={direction}, slot={slot}"));
+        }
+    }
+}
+
+#[test]
+fn block_reply_rundown_delays_pause_until_its_completion_or_return() {
+    for original_direction in [SEND, RECEIVE] {
+        let f = Fixture::new();
+        let mut a = f.adapter();
+        let mut source = Source::packet(false, true);
+        state(|s| {
+            s.classify_result = -1;
+            s.inline = false;
+        });
+        unsafe {
+            start(&mut *a);
+            if original_direction == SEND {
+                send((&mut *a as *mut Adapter).cast(), &mut *source.nbl, 0, 0);
+            } else {
+                receive((&mut *a as *mut Adapter).cast(), &mut *source.nbl, 0, 1, 0);
+            }
+            let pending = state(|s| s.pending.remove(0));
+            assert_eq!(a.active, 1);
+            fwx_finish(pending, FINISH_BLOCK);
+            assert_eq!(a.active, 1); // Only the independently owned reply remains.
+            let mut pause = NDIS_FILTER_PAUSE_PARAMETERS::default();
+            assert_eq!(
+                filter_pause((&mut *a as *mut Adapter).cast(), &mut pause),
+                FWX_WDK_NDIS_PENDING as NDIS_STATUS
+            );
+            let reply = state(|s| s.responses[0].nbl) as PNET_BUFFER_LIST;
+            if original_direction == SEND {
+                return_receive((&mut *a as *mut Adapter).cast(), reply, 0);
+            } else {
+                send_complete((&mut *a as *mut Adapter).cast(), reply, 0);
+            }
+            assert_eq!(a.active, 0);
+        }
+        state(|s| {
+            assert_eq!(
+                s.events
+                    .iter()
+                    .filter(|e| matches!(e, Event::PauseComplete))
+                    .count(),
+                1
+            )
+        });
+    }
+}
+
+#[test]
+fn drop_cancel_stopped_and_unsafe_packets_never_reply() {
+    for direction in [SEND, RECEIVE] {
+        for mode in 0..7 {
+            let f = Fixture::new();
+            let mut a = f.adapter();
+            let mut source = Source::packet(false, true);
+            let finish = match mode {
+                0 => 1,
+                1 => FINISH_CANCEL,
+                _ => FINISH_BLOCK,
+            };
+            match mode {
+                3 => {
+                    source.nbl.NetBufferListInfo[MediaSpecificInformation as usize] =
+                        1usize as PVOID
+                }
+                4 => source.nbl.NblFlags |= NDIS_NBL_FLAGS_HD_SPLIT,
+                5 => source.data[47] = 0x14, // Never answer an incoming TCP RST.
+                6 => source.data[20] = 0x20, // Fragmented IPv4.
+                _ => {}
+            }
+            unsafe {
+                start(&mut *a);
+                let nbl = create_ndis_packet(&mut *a, &mut *source.nbl, 0, 0, direction).unwrap();
+                if mode == 2 {
+                    stop(&mut *a);
+                }
+                fwx_finish(nbl as usize, finish);
+                assert_eq!(a.active, 0);
+                stop(&mut *a);
+            }
+            state(|s| assert!(s.responses.is_empty(), "mode={mode}, direction={direction}"));
+        }
+    }
+}
+
+#[test]
+fn mixed_block_children_and_early_verdict_keep_parent_chain_unchanged() {
+    for direction in [SEND, RECEIVE] {
+        for early in [false, true] {
+            let f = Fixture::new();
+            let mut a = f.adapter();
+            let mut first = Source::packet(false, true);
+            let mut second = Source::packet(true, false);
+            state(|s| {
+                s.classify_result = CLASSIFY_SPLIT;
+                s.split_results = vec![
+                    if early { -1 } else { FINISH_BLOCK as i32 },
+                    FINISH_BLOCK as i32,
+                ];
+                if early {
+                    s.split_early_finish = Some(FINISH_BLOCK);
+                }
+            });
+            unsafe {
+                let next = &mut *second._nb as *mut NET_BUFFER;
+                packet::set_next_nb(&mut *first._nb, next);
+                start(&mut *a);
+                if direction == SEND {
+                    send((&mut *a as *mut Adapter).cast(), &mut *first.nbl, 0, 0);
+                } else {
+                    receive((&mut *a as *mut Adapter).cast(), &mut *first.nbl, 0, 1, 0);
+                }
+                assert_eq!(a.active, 0);
+                assert_eq!(packet::next_nb(&mut *first._nb), next);
+                assert!(first.nbl.Context.is_null());
+                stop(&mut *a);
+            }
+            state(|s| assert_eq!(s.responses.len(), 2));
+        }
+    }
+}
+
+#[test]
+fn every_nb_in_a_blocked_homogeneous_nbl_receives_a_response() {
+    let f = Fixture::new();
+    let mut a = f.adapter();
+    let mut first = Source::packet(false, true);
+    let mut second = Source::packet(false, true);
+    state(|s| s.classify_result = FINISH_BLOCK as i32);
+    unsafe {
+        packet::set_next_nb(&mut *first._nb, &mut *second._nb);
+        start(&mut *a);
+        send((&mut *a as *mut Adapter).cast(), &mut *first.nbl, 0, 0);
+        assert_eq!(a.active, 0);
+        stop(&mut *a);
+    }
+    state(|s| assert_eq!(s.responses.len(), 2));
+}
+
+#[test]
+fn icmp_errors_are_rate_limited_per_adapter_without_limiting_tcp_resets() {
+    let f = Fixture::new();
+    let mut a = f.adapter();
+    let mut source = Source::packet(true, false);
+    state(|s| s.classify_result = FINISH_BLOCK as i32);
+    unsafe {
+        start(&mut *a);
+        for _ in 0..ICMP_PER_WINDOW + 5 {
+            send((&mut *a as *mut Adapter).cast(), &mut *source.nbl, 0, 0);
+        }
+        state(|s| assert_eq!(s.responses.len(), ICMP_PER_WINDOW as usize));
+        let mut tcp = Source::packet(false, true);
+        send((&mut *a as *mut Adapter).cast(), &mut *tcp.nbl, 0, 0);
+        state(|s| {
+            assert_eq!(s.responses.len(), ICMP_PER_WINDOW as usize + 1);
+            s.now_ms += ICMP_WINDOW_MS;
+        });
+        send((&mut *a as *mut Adapter).cast(), &mut *source.nbl, 0, 0);
+        state(|s| assert_eq!(s.responses.len(), ICMP_PER_WINDOW as usize + 2));
+        assert_eq!(a.active, 0);
+        stop(&mut *a);
+    }
+}
+
+#[test]
+fn failed_reply_snapshot_still_finishes_blocked_original_once() {
+    let f = Fixture::new();
+    let mut a = f.adapter();
+    let mut source = Source::packet(false, false);
+    state(|s| s.classify_result = FINISH_BLOCK as i32);
+    unsafe {
+        start(&mut *a);
+        packet::reset_test_allocator(Some(2)); // Context succeeds, NdisGetDataBuffer fails.
+        send((&mut *a as *mut Adapter).cast(), &mut *source.nbl, 0, 0);
+        assert_eq!(a.active, 0);
+        assert!(source.nbl.Context.is_null());
+        stop(&mut *a);
+    }
+    state(|s| {
+        assert!(s.responses.is_empty());
+        assert_eq!(
+            s.events
+                .iter()
+                .filter(|e| matches!(e, Event::Complete(_, _, _)))
+                .count(),
+            1
+        );
+    });
+}
+
+#[test]
+fn block_replies_skip_broadcast_or_unknown_ipv4_targets_and_bad_receive_checksums() {
+    for target in [
+        crate::native_local_address::LocalMatch::Local,
+        crate::native_local_address::LocalMatch::Unknown,
+    ] {
+        let f = Fixture::new();
+        let mut a = f.adapter();
+        let mut source = Source::packet(false, false);
+        state(|s| {
+            s.classify_result = FINISH_BLOCK as i32;
+            s.response_target = target;
+        });
+        unsafe {
+            start(&mut *a);
+            receive((&mut *a as *mut Adapter).cast(), &mut *source.nbl, 0, 1, 0);
+            assert_eq!(a.active, 0);
+            stop(&mut *a);
+        }
+        state(|s| assert!(s.responses.is_empty()));
+    }
+    for kind in 0..3 {
+        let f = Fixture::new();
+        let mut a = f.adapter();
+        let mut source = Source::packet(true, kind == 1);
+        let mut checksum: NDIS_TCP_IP_CHECKSUM_NET_BUFFER_LIST_INFO = unsafe { zeroed() };
+        unsafe {
+            match kind {
+                0 => checksum.__bindgen_anon_1.Receive.set_IpChecksumFailed(1),
+                1 => checksum.__bindgen_anon_1.Receive.set_TcpChecksumFailed(1),
+                _ => checksum.__bindgen_anon_1.Receive.set_UdpChecksumFailed(1),
+            }
+            source.nbl.NetBufferListInfo[TcpIpChecksumNetBufferListInfo as usize] =
+                checksum.__bindgen_anon_1.Value;
+            state(|s| s.classify_result = FINISH_BLOCK as i32);
+            start(&mut *a);
+            receive((&mut *a as *mut Adapter).cast(), &mut *source.nbl, 0, 1, 0);
+            assert_eq!(a.active, 0);
+            stop(&mut *a);
+        }
+        state(|s| assert!(s.responses.is_empty()));
+    }
+}
+
+#[test]
+fn offloaded_ack_gets_a_clean_tcp_reset_but_udp_offload_stays_silent() {
+    for direction in [SEND, RECEIVE] {
+        for tcp in [false, true] {
+            let f = Fixture::new();
+            let mut a = f.adapter();
+            let mut source = Source::packet(true, tcp);
+            if tcp {
+                source.data[67] = 0x10;
+            }
+            let slot = if direction == SEND {
+                if tcp {
+                    TcpLargeSendNetBufferListInfo
+                } else {
+                    UdpSegmentationOffloadInfo
+                }
+            } else if tcp {
+                TcpRecvSegCoalesceInfo
+            } else {
+                UdpRecvSegCoalesceOffloadInfo
+            };
+            source.nbl.NetBufferListInfo[slot as usize] = 1usize as PVOID;
+            state(|s| s.classify_result = FINISH_BLOCK as i32);
+            unsafe {
+                start(&mut *a);
+                if direction == SEND {
+                    send((&mut *a as *mut Adapter).cast(), &mut *source.nbl, 0, 0);
+                } else {
+                    receive((&mut *a as *mut Adapter).cast(), &mut *source.nbl, 0, 1, 0);
+                }
+                assert_eq!(a.active, 0);
+                stop(&mut *a);
+            }
+            state(|s| assert_eq!(s.responses.len(), usize::from(tcp)));
+        }
+    }
+}
+
+#[test]
+fn pause_during_first_block_reply_suppresses_remaining_replies() {
+    for direction in [SEND, RECEIVE] {
+        let f = Fixture::new();
+        let mut a = f.adapter();
+        let mut first = Source::packet(false, true);
+        let mut second = Source::packet(false, true);
+        state(|s| {
+            s.classify_result = FINISH_BLOCK as i32;
+            s.pause_after_forward = true;
+        });
+        unsafe {
+            packet::set_next_nb(&mut *first._nb, &mut *second._nb);
+            start(&mut *a);
+            if direction == SEND {
+                send((&mut *a as *mut Adapter).cast(), &mut *first.nbl, 0, 0);
+            } else {
+                receive((&mut *a as *mut Adapter).cast(), &mut *first.nbl, 0, 1, 0);
+            }
+            assert_eq!(a.active, 0);
+            assert_eq!(a.running, 0);
+        }
+        state(|s| {
+            assert_eq!(s.responses.len(), 1);
+            assert_eq!(
+                s.events
+                    .iter()
+                    .filter(|e| matches!(e, Event::PauseComplete))
+                    .count(),
+                1
+            );
+        });
     }
 }
 
@@ -1966,7 +2566,7 @@ fn cancel_during_classification_aborts_current_and_matching_chain_members() {
         assert!(first.Context.is_null());
         assert!(last.Context.is_null());
         assert!(!other.Context.is_null());
-        assert!((*a).send_batches.is_null());
+        assert!(a.send_batches.is_null());
         assert_eq!(a.active, 1);
 
         // A new send with the same ID, after cancellation returns, is not stale.

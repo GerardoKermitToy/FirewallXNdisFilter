@@ -16,6 +16,7 @@ native-wdk = []
 
 [dependencies]
 firewallx-protocol = { path = "../../../protocol" }
+firewallx-policy = { path = "../../../policy" }
 likely_stable.workspace = true
 
 [build-dependencies]

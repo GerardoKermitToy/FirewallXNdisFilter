@@ -280,12 +280,16 @@ IP arrays contain network-order address bytes. IPv4 uses the first four bytes; t
 |---|---:|---|
 | `Accept` | 2 | Allow this NBL. |
 | `PermanentAccept` | 3 | Allow and cache the TCP/UDP tuple decision when cacheable; matching cache hits refresh its idle TTL. |
-| `Block` | 4 | Silently discard this NBL. |
-| `PermanentBlock` | 5 | Discard and cache the TCP/UDP tuple decision when cacheable. |
-| `Drop` | 6 | Silently discard this NBL; same data-path action as Block. |
-| `PermanentDrop` | 7 | Discard and cache the TCP/UDP tuple decision when cacheable. |
+| `Block` | 4 | Discard this NBL and reply to each safely identifiable TCP/UDP sender as described below. |
+| `PermanentBlock` | 5 | Block with replies and cache that action for the TCP/UDP tuple when cacheable. |
+| `Drop` | 6 | Silently discard this NBL, without a reply. |
+| `PermanentDrop` | 7 | Silently discard and cache the TCP/UDP tuple decision when cacheable. |
 
-No TCP RST or ICMP rejection is generated. `Undecided=0`, `Undeterminable=1`, `RedirectNameServer=8`, `RedirectTunnel=9`, `Failed=10`, and `RedirectSplitTunnel=11` are not accepted as verdicts.
+`Block`/`PermanentBlock`, including cache hits, generate **TCP RST** or **ICMP Port Unreachable** (IPv4 type 3/code 3; IPv6 type 1/code 4). Replies reverse the observed Ethernet/IP addresses and TCP ports on the same adapter/port: a blocked host send produces an upper receive indication; a blocked host receive produces a lower send. In-band VLAN tags and the scalar NDIS VLAN tag are preserved; unrelated OOB/offload metadata is not copied. TCP resets follow the ACK/sequence-space rules and never answer another RST. ICMP quotes the original IP packet, bounded so the reply IP packet is at most 576 bytes for IPv4 or 1280 for IPv6; ICMP errors are limited to 100 per adapter per 1-second window. Generated replies do not enter this filter's verdict/cache/bandwidth path and are not per-verdict acknowledgements or a delivery guarantee.
+
+Unsafe replies are suppressed while the original remains blocked: non-TCP/UDP, fragments, non-unicast Ethernet/IP endpoints, incomplete or unsupported headers (including IPv4 source routing and IPv6 routing/IPsec headers), failed receive-checksum metadata, unsupported NDIS flags/OOB, and unreadable packet storage. IPv4 reply targets are rechecked against the prefix inventory to suppress directed-broadcast targets; an unavailable/dirty inventory also suppresses these replies. UDP segmentation/coalescing offloads are not quoted; a TCP segmentation/coalescing offload can receive a reset only when ACK supplies an unambiguous reset sequence. Pause closes reply admission and waits for admitted replies to complete/return. `Drop`/`PermanentDrop`, cancellation, and fail-closed timeout/disconnect/queue fallback never generate replies. This behavior requires a rebuilt SYS; unchanged wire version 0.3.3.0 does not distinguish older SYS builds that silently treated Block as Drop.
+
+`Undecided=0`, `Undeterminable=1`, `RedirectNameServer=8`, `RedirectTunnel=9`, `Failed=10`, and `RedirectSplitTunnel=11` are not accepted as verdicts.
 
 Pending decisions have a **8000 ms default deadline**, measured from classification, not from when an application reads the event. The driver checks timeouts every **1 second only while pending NBLs exist**, so fallback may run up to roughly one additional check interval after the deadline, plus DPC scheduling delay. Verdicts are still checked against the actual deadline and applied immediately when valid; they do not wait for the timer. The default fallback is **fail-closed (drop)** on missing controller, disconnect/shutdown, timeout, or policy/queue limits. Without a controller, eligible transit IP packets are dropped immediately; with a controller online, an uncached packet waits for a userspace verdict until its deadline and is dropped if unanswered. Local-address exemptions and unavailable-inventory bypass are applied before policy. A valid cached PermanentAccept is still an explicit userspace decision and may admit matching traffic while that session remains online. Disconnect/shutdown clears those cached decisions. Non-IP control-frame bypass is unchanged. Pause/invalidated attachments, malformed packets, unsupported copy metadata, and unsafe copy cases always drop, even if fail-open is explicitly configured.
 

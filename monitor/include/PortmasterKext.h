@@ -239,6 +239,9 @@ public:
     // four growing tables per interface: TCP/UDP, each IPv4/IPv6; key=IP+port only.
     // TCP/UDP stay separate; both directions share tuples within one table. OOM skips insertion.
     // Default TTL is 60 seconds: PermanentAccept hits refresh it; Block/Drop do not.
+    // Block/PermanentBlock reply with TCP RST or ICMP port-unreachable when safe;
+    // Drop/PermanentDrop and timeout/disconnect fallback remain silent.
+    // This semantic distinction requires a rebuilt SYS; wire IDs/version are unchanged.
     // Pending verdict timeout is 8 seconds by default; missing verdicts default to drop.
     // Missing/disconnected controller and policy allocation failure also default to drop.
     bool SendVerdict(uint64_t id, Verdict verdict, std::string& error);

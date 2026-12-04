@@ -58,6 +58,9 @@ bool DecodeAdapterInfoHeader(const uint8_t* bytes, size_t length,
 bool DecodeAdapterInfo(const uint8_t* bytes, size_t length,
                        AdapterSnapshot& out, std::string& error);
 
+// Block/PermanentBlock request safe TCP RST / ICMP port-unreachable replies;
+// Drop/PermanentDrop stay silent. Their existing bytes and wire version do not change.
+// The codec validates syntax only, not reply support or delivery by a live SYS.
 bool IsSupportedVerdict(uint8_t verdict) noexcept;
 // Supported command bytes are 0, 1 and 4..7; the former byte 8 is unsupported.
 bool ValidateCommands(const uint8_t* bytes, size_t length, std::string& error);

@@ -1,4 +1,6 @@
 // NDIS records use the explicit 0.3.3.0 layout.
+// Block versus Drop is a kernel action, not a codec remapping: keep bytes 4/5
+// distinct from 6/7 without changing the wire version.
 #include "DriverProtocol.h"
 
 #include <algorithm>

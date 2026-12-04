@@ -141,9 +141,27 @@ pub(crate) fn tuple_hash(connection: &Connection) -> u64 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum CachedAction {
+    Allow,
+    Block,
+    Drop,
+}
+impl From<firewallx_protocol::Verdict> for CachedAction {
+    fn from(verdict: firewallx_protocol::Verdict) -> Self {
+        if verdict.allows() {
+            Self::Allow
+        } else if verdict.blocks() {
+            Self::Block
+        } else {
+            Self::Drop
+        }
+    }
+}
 #[derive(Clone, Copy)]
 pub(crate) struct Decision {
-    pub allow: bool,
+    pub action: CachedAction,
     pub expires: u64,
 }
 // Keep tuple and verdict together, with the same stride as a standard map pair.
@@ -153,7 +171,7 @@ pub(crate) struct Decision {
 struct Entry<const N: usize> {
     tuple: Tuple<N>,
     expires: u64,
-    allow: bool,
+    action: CachedAction,
 }
 struct Table<const N: usize> {
     buffer: Buffer,
@@ -433,24 +451,24 @@ impl<const N: usize> Cache<N> {
             allocator,
         })
     }
-    fn get(&self, tuple: &Tuple<N>, hash: u64, now: u64) -> Option<bool> {
+    fn get(&self, tuple: &Tuple<N>, hash: u64, now: u64) -> Option<CachedAction> {
         for table in [&self.current, &self.previous] {
             if let Some(entry) = table.get_entry(tuple, hash) {
-                return (entry.expires > now).then_some(entry.allow);
+                return (entry.expires > now).then_some(entry.action);
             }
         }
         None
     }
-    fn apply(&mut self, tuple: &Tuple<N>, hash: u64, now: u64, ttl: u64) -> Option<bool> {
+    fn apply(&mut self, tuple: &Tuple<N>, hash: u64, now: u64, ttl: u64) -> Option<CachedAction> {
         for table in [&mut self.current, &mut self.previous] {
             if let Some(entry) = table.get_entry_mut(tuple, hash) {
                 if entry.expires <= now {
                     return None;
                 }
-                if entry.allow {
+                if entry.action == CachedAction::Allow {
                     entry.expires = now.saturating_add(ttl);
                 }
-                return Some(entry.allow);
+                return Some(entry.action);
             }
         }
         None
@@ -612,7 +630,7 @@ impl Caches {
             }
         }
     }
-    pub(crate) fn get(&self, c: &Connection, now: u64) -> Option<bool> {
+    pub(crate) fn get(&self, c: &Connection, now: u64) -> Option<CachedAction> {
         let protocol = Self::transport(c.protocol)?;
         if unlikely(c.ipv6) {
             let tuple = Tuple::from_connection(c);
@@ -622,7 +640,7 @@ impl Caches {
             self.ipv4[protocol].get(&tuple, tuple.hash(), now)
         }
     }
-    pub(crate) fn apply(&mut self, c: &Connection, now: u64, ttl: u64) -> Option<bool> {
+    pub(crate) fn apply(&mut self, c: &Connection, now: u64, ttl: u64) -> Option<CachedAction> {
         let protocol = Self::transport(c.protocol)?;
         if unlikely(c.ipv6) {
             let tuple = Tuple::from_connection(c);
@@ -646,7 +664,7 @@ impl Caches {
             self.ipv6[protocol].insert(
                 Entry {
                     tuple: Tuple::from_connection(c),
-                    allow: decision.allow,
+                    action: decision.action,
                     expires: decision.expires,
                 },
                 now,
@@ -656,7 +674,7 @@ impl Caches {
             self.ipv4[protocol].insert(
                 Entry {
                     tuple: Tuple::from_connection(c),
-                    allow: decision.allow,
+                    action: decision.action,
                     expires: decision.expires,
                 },
                 now,
